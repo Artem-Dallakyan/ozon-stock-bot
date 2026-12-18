@@ -1,0 +1,26 @@
+﻿# --- Секреты и локальные данные (НЕ коммитить!) ---
+.env
+*.db
+*.sqlite3
+
+# --- Python ---
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+env/
+
+# --- IDE / OS ---
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+
+# --- Логи ---
+*.log
+logs/
+
+# --- Прочее ---
+*.tmp
+*.bak
