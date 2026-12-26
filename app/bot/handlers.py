@@ -1,4 +1,4 @@
-﻿"""
+"""
 Хендлеры команд бота (админка через Telegram).
 
 Команды:
@@ -20,7 +20,7 @@ from app.db.repository import (
 )
 
 router = Router()
-router.message.filter(IsAllowedUser())  # все команды — только для своих
+router.message.filter(IsAllowedUser())
 
 
 @router.message(Command("start"))
@@ -33,7 +33,8 @@ async def cmd_start(message: Message) -> None:
         "Команды:\n"
         "/status — остатки товаров\n"
         "/threshold &lt;артикул&gt; &lt;число&gt; — изменить порог\n"
-        "/help — справка"
+        "/help — справка",
+        parse_mode="HTML",
     )
 
 
@@ -44,7 +45,8 @@ async def cmd_help(message: Message) -> None:
         "📋 <b>Команды</b>\n\n"
         "/status — показать все товары с остатками и порогами\n"
         "/threshold &lt;артикул&gt; &lt;число&gt; — установить новый порог\n"
-        "   пример: <code>/threshold lkjghhgfgdgd 10</code>"
+        "   пример: <code>/threshold lkjghhgfgdgd 10</code>",
+        parse_mode="HTML",
     )
 
 
@@ -56,7 +58,7 @@ async def cmd_status(message: Message) -> None:
         shop_repo = ShopRepository(conn)
         shop = shop_repo.get_first()
         if not shop:
-            await message.answer("Магазин не найден. Запусти сидер на сервере.")
+            await message.answer("Магазин не найден.")
             return
 
         product_repo = ProductRepository(conn)
@@ -67,7 +69,6 @@ async def cmd_status(message: Message) -> None:
 
         lines = [f"📦 <b>Товары магазина «{shop['name']}»</b>\n"]
         for p in products:
-            # берём последний остаток из alert_state, если есть
             state = conn.execute(
                 "SELECT last_stock FROM alert_state WHERE product_id = ?",
                 (p["id"],),
@@ -80,22 +81,20 @@ async def cmd_status(message: Message) -> None:
                 f"  остаток: {stock} | порог: {p['threshold']}"
             )
 
-        await message.answer("\n".join(lines))
+        await message.answer("\n".join(lines), parse_mode="HTML")
     finally:
         conn.close()
 
 
 @router.message(Command("threshold"))
 async def cmd_threshold(message: Message) -> None:
-    """Изменить порог уведомления для товара.
-
-    Использование: /threshold <артикул> <число>
-    """
+    """Изменить порог уведомления для товара."""
     args = (message.text or "").split(maxsplit=2)
     if len(args) < 3:
         await message.answer(
             "Использование: <code>/threshold &lt;артикул&gt; &lt;число&gt;</code>\n"
-            "Пример: <code>/threshold lkjghhgfgdgd 10</code>"
+            "Пример: <code>/threshold lkjghhgfgdgd 10</code>",
+            parse_mode="HTML",
         )
         return
 
@@ -120,7 +119,7 @@ async def cmd_threshold(message: Message) -> None:
         products = product_repo.get_by_shop(shop["id"])
         product = next((p for p in products if p["sku"] == sku), None)
         if not product:
-            await message.answer(f"Товар с артикулом <code>{sku}</code> не найден.")
+            await message.answer(f"Товар с артикулом <code>{sku}</code> не найден.", parse_mode="HTML")
             return
 
         conn.execute(
@@ -132,7 +131,8 @@ async def cmd_threshold(message: Message) -> None:
 
         await message.answer(
             f"✅ Порог для <b>{product['name'] or sku}</b> "
-            f"(<code>{sku}</code>) установлен: <b>{new_threshold}</b>"
+            f"(<code>{sku}</code>) установлен: <b>{new_threshold}</b>",
+            parse_mode="HTML",
         )
     finally:
         conn.close()
