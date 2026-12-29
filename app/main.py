@@ -12,7 +12,7 @@ from app.scheduler import create_scheduler, poll_once
 
 # Прокси для доступа к Telegram.
 # Если не нужен (зарубежный VPS) — поставь None.
-PROXY_URL = "socks5://127.0.0.1:1080"
+PROXY_URL = None
 
 # Сколько раз пробовать переподключиться при обрыве
 MAX_POLL_RETRIES = 5

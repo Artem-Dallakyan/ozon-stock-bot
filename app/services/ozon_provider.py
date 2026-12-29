@@ -1,14 +1,13 @@
-﻿"""
-Провайдер остатков Ozon (FBO).
+"""
+Провайдер остатков Ozon (FBO) + аналитика по кластерам.
 
-Получает список товаров магазина и их остатки на складах FBO.
-Использует официальные методы Seller API:
-  - POST /v3/product/list                          — список товаров
-  - POST /v3/product/info/list                     — названия товаров
-  - POST /v1/product/info/stocks-by-warehouse/fbo  — остатки FBO по складам
+Методы:
+  - /v3/product/list                               — список товаров
+  - /v3/product/info/list                          — названия товаров
+  - /v1/product/info/stocks-by-warehouse/fbo       — остатки FBO по складам (для текущего мониторинга)
+  - /v1/analytics/stocks                           — остатки и дни запаса (idc) по кластерам
 
-Авторизация: заголовки Client-Id и Api-Key (без OAuth).
-Лимиты: до 50 запросов/сек на Client-Id; держим паузу между запросами.
+Авторизация: заголовки Client-Id и Api-Key.
 """
 import asyncio
 from dataclasses import dataclass
@@ -19,39 +18,37 @@ from loguru import logger
 
 from app.crypto import decrypt
 
-# Базовый URL Seller API (без завершающего слэша)
 OZON_BASE_URL = "https://api-seller.ozon.ru"
-
-# Пауза между запросами к API (сек). Ozon допускает до 50/сек,
-# но безопаснее держать запас — другие интеграции могут делить лимит.
 REQUEST_DELAY = 0.2
 
 
 @dataclass
 class StockItem:
     """Остаток одного товара (суммарно по всем складам FBO)."""
-    offer_id: str          # артикул продавца
-    product_id: int        # внутренний ID Ozon
-    sku: Optional[int]     # SKU карточки (может отсутствовать)
-    name: str              # название товара
-    stock: int             # доступно к продаже (present - reserved)
-    reserved: int          # зарезервировано покупателями
+    offer_id: str
+    product_id: int
+    sku: Optional[int]
+    name: str
+    stock: int
+    reserved: int
+
+
+@dataclass
+class ClusterStock:
+    """Остаток товара в разрезе кластера (из /v1/analytics/stocks)."""
+    sku: int
+    cluster_name: str
+    available_stock_count: int
+    idc_cluster: float          # на сколько дней хватит остатка в кластере
+    ads_cluster: float          # среднесуточные продажи в кластере
 
 
 class OzonStockProvider:
-    """
-    Провайдер остатков для одного магазина.
-
-    Принимает shop (запись из БД) — берёт оттуда ozon_client_id и
-    зашифрованный ozon_api_key, расшифровывает его.
-    """
-
     def __init__(self, shop: dict):
         self.client_id = shop["ozon_client_id"]
         self.api_key = decrypt(shop["ozon_api_key"])
 
     def _headers(self) -> dict:
-        """Заголовки авторизации для всех запросов к Seller API."""
         return {
             "Client-Id": self.client_id,
             "Api-Key": self.api_key,
@@ -59,7 +56,6 @@ class OzonStockProvider:
         }
 
     async def _post(self, path: str, payload: dict) -> dict:
-        """POST-запрос к Seller API с обработкой ошибок и паузой."""
         url = f"{OZON_BASE_URL}{path}"
         async with httpx.AsyncClient(timeout=30.0) as client:
             response = await client.post(url, headers=self._headers(), json=payload)
@@ -71,7 +67,6 @@ class OzonStockProvider:
                 await asyncio.sleep(retry_after)
                 response = await client.post(url, headers=self._headers(), json=payload)
 
-            # Логируем тело ошибки — по нему видно, что именно не понравилось Ozon
             if response.status_code >= 400:
                 logger.error(f"Ozon {response.status_code} на {path}: {response.text}")
 
@@ -79,22 +74,12 @@ class OzonStockProvider:
             return response.json()
 
     async def get_products(self) -> list[dict]:
-        """
-        Получить все товары магазина через /v3/product/list,
-        затем дозаполнить названия через /v3/product/info/list.
-
-        Возвращает список словарей с полями: offer_id, product_id, sku, name.
-        """
+        """Список товаров + названия."""
         products: list[dict] = []
         last_id = ""
 
-        # 1. Список товаров (offer_id, product_id, sku) — постранично
         while True:
-            payload = {
-                "filter": {"visibility": "ALL"},
-                "last_id": last_id,
-                "limit": 1000,
-            }
+            payload = {"filter": {"visibility": "ALL"}, "last_id": last_id, "limit": 1000}
             data = await self._post("/v3/product/list", payload)
             result = data.get("result", {})
             items = result.get("items", [])
@@ -106,7 +91,7 @@ class OzonStockProvider:
                     "offer_id": item.get("offer_id", ""),
                     "product_id": item.get("product_id", 0),
                     "sku": item.get("sku"),
-                    "name": "",  # заполним ниже
+                    "name": "",
                 })
 
             if len(items) < 1000:
@@ -119,7 +104,6 @@ class OzonStockProvider:
             logger.info("Получено товаров: 0")
             return []
 
-        # 2. Названия через /v3/product/info/list (по product_id, до 1000 за раз)
         product_ids = [p["product_id"] for p in products if p["product_id"]]
         names_by_id: dict[int, str] = {}
 
@@ -141,22 +125,13 @@ class OzonStockProvider:
         return products
 
     async def get_fbo_stocks(self, offer_ids: list[str]) -> dict[str, StockItem]:
-        """
-        Получить остатки FBO для списка offer_id.
-
-        Возвращает словарь {offer_id: StockItem} с суммарным stock по всем складам.
-        """
+        """Остатки FBO по складам (суммарно)."""
         aggregated: dict[str, StockItem] = {}
         cursor = ""
 
         while True:
-            payload = {
-                "offer_ids": offer_ids,
-                "limit": 1000,
-                "cursor": cursor,
-            }
+            payload = {"offer_ids": offer_ids, "limit": 1000, "cursor": cursor}
             data = await self._post("/v1/product/info/stocks-by-warehouse/fbo", payload)
-
             items = data.get("products", [])
             if not items:
                 break
@@ -172,7 +147,7 @@ class OzonStockProvider:
                         offer_id=offer_id,
                         product_id=item.get("product_id", 0),
                         sku=item.get("sku"),
-                        name="",  # заполним из get_products
+                        name="",
                         stock=0,
                         reserved=0,
                     )
@@ -188,11 +163,51 @@ class OzonStockProvider:
         logger.info(f"Получено остатков FBO для {len(aggregated)} товаров")
         return aggregated
 
+    async def get_cluster_stocks(self, skus: list[int]) -> list[ClusterStock]:
+        """
+        Остатки и дни запаса (idc) в разрезе кластеров через /v1/analytics/stocks.
+
+        Ozon возвращает список по складам (сотни строк на товар). Мы группируем
+        по (sku, cluster_name): суммируем available_stock_count, берём idc_cluster
+        и ads_cluster (они одинаковы в пределах кластера).
+        """
+        aggregated: dict[tuple[int, str], ClusterStock] = {}
+        if not skus:
+            return []
+
+        for i in range(0, len(skus), 100):
+            chunk = skus[i:i + 100]
+            payload = {"skus": [str(s) for s in chunk]}
+            data = await self._post("/v1/analytics/stocks", payload)
+
+            items = data.get("items") or data.get("result") or []
+            for item in items:
+                sku = item.get("sku")
+                cluster_name = item.get("cluster_name", "")
+                if not sku or not cluster_name:
+                    continue
+
+                idc = item.get("idc_cluster")
+                ads = item.get("ads_cluster")
+                stock = int(item.get("available_stock_count", 0) or 0)
+
+                key = (int(sku), cluster_name)
+                if key not in aggregated:
+                    aggregated[key] = ClusterStock(
+                        sku=int(sku),
+                        cluster_name=cluster_name,
+                        available_stock_count=0,
+                        idc_cluster=float(idc) if idc is not None else None,
+                        ads_cluster=float(ads) if ads is not None else 0.0,
+                    )
+                aggregated[key].available_stock_count += stock
+
+        result = list(aggregated.values())
+        logger.info(f"Получено кластерных остатков: {len(result)}")
+        return result
+
     async def get_stock_items(self) -> list[StockItem]:
-        """
-        Полный цикл: список товаров + остатки FBO, объединённые в StockItem.
-        Это основной метод, который будет вызывать Notifier/планировщик.
-        """
+        """Полный цикл: товары + остатки FBO."""
         products = await self.get_products()
         if not products:
             return []
